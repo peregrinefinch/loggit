@@ -1,0 +1,15 @@
+name = "loggit"
+version = "1.0.0"
+description = "Structured Pooka logging on Erlang/OTP Logger"
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "loggit" }
+links = [{ title = "Compiler", href = "https://github.com/pooka-lang/pooka" }]
+
+[dependencies]
+pooka_stdlib = ">= 0.4.0 and < 1.0.0"
+
+[[documentation.pages]]
+title = "Logging and error collection"
+path = "integration.html"
+source = "docs/integration.md"

@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Loggit sends events to the node's Erlang/OTP Logger. A console formatter
+//// renders those events for people, while a separate handler delivers typed
+//// events to a collector. An error tracker can group stack frames and attach
+//// request fields without parsing the terminal.
+module loggit
+
+import pooka/list
+
+/// OTP severity, from the least to the most severe.
+enum Level {
+  Debug,
+  Info,
+  Notice,
+  Warning,
+  Error,
+  Critical,
+  Alert,
+  Emergency
+}
+
+/// Auto checks the logging device and honours NO_COLOR and FORCE_COLOR=1.
+enum Colour {
+  Auto,
+  Always,
+  Never
+}
+
+/// Choose a short console line or include UTC time, fields and stack frames.
+enum ConsoleStyle {
+  Simple,
+  Detailed
+}
+
+/// One stack location. Foreign frames may lack a source file or line.
+class Frame(
+  module_name: String,
+  function_name: String,
+  arity: Int,
+  file: Option(String),
+  line: Option(Int)
+)
+
+/// A captured exception or exit with its original BEAM stack.
+class Failure(
+  kind: String,
+  reason: String,
+  source: Option(#(String, Int)),
+  frames: List(Frame)
+)
+
+/// A normalized Logger event. Timestamp is UTC microseconds since the epoch.
+/// Fields contain the explicit Loggit context and event fields.
+class Event(
+  level: Level,
+  message: String,
+  timestamp_us: Int,
+  origin: Option(String),
+  fields: List(#(String, String)),
+  failure: Option(Failure)
+)
+
+/// Counts events rejected at capacity and callbacks that failed.
+class SinkStats(dropped: Int, failed: Int)
+
+external _Logger from erlang "loggit_ffi" {
+  set_level(rank: Int) -> Result(Nil, String)
+
+  install_console(mode: Int, detailed: Bool) -> Result(Nil, String)
+
+  emit(rank: Int, message: String, fields: List(#(String, String))) -> Nil
+
+  with_fields(fields: List(#(String, String)), work: fn() -> a) -> a
+
+  attempt(work: fn() -> a) -> Result(
+    a,
+    #(
+      String,
+      String,
+      Option(#(String, Int)),
+      List(#(String, String, Int, Option(String), Option(Int)))
+    )
+  )
+
+  report(
+    message: String,
+    failure: #(
+      String,
+      String,
+      Option(#(String, Int)),
+      List(#(String, String, Int, Option(String), Option(Int)))
+    ),
+    fields: List(#(String, String))
+  ) -> Nil
+
+  subscribe(
+    rank: Int,
+    capacity: Int,
+    deliver: fn(
+      Int,
+      String,
+      Int,
+      Option(String),
+      List(#(String, String)),
+      Option(
+        #(
+          String,
+          String,
+          Option(#(String, Int)),
+          List(#(String, String, Int, Option(String), Option(Int)))
+        )
+      )
+    ) -> Nil
+  ) -> Result(Nil, String)
+
+  unsubscribe() -> Result(Nil, String)
+
+  flush(timeout_ms: Int) -> Result(Nil, String)
+
+  sink_stats() -> Result(#(Int, Int), String)
+}
+
+_rank(level: Level) -> Int {
+  match level {
+    Level.Debug -> 0
+    Level.Info -> 1
+    Level.Notice -> 2
+    Level.Warning -> 3
+    Level.Error -> 4
+    Level.Critical -> 5
+    Level.Alert -> 6
+    Level.Emergency -> 7
+  }
+}
+
+_level(rank: Int) -> Level {
+  match rank {
+    0 -> Level.Debug
+    1 -> Level.Info
+    2 -> Level.Notice
+    3 -> Level.Warning
+    4 -> Level.Error
+    5 -> Level.Critical
+    6 -> Level.Alert
+    _ -> Level.Emergency
+  }
+}
+
+_failure(
+  value: #(
+    String,
+    String,
+    Option(#(String, Int)),
+    List(#(String, String, Int, Option(String), Option(Int)))
+  )
+) -> Failure {
+  let #(kind, reason, source, frames) = value
+  Failure(kind, reason, source, list.map(frames, fn(raw) {
+    let #(module_name, function_name, arity, file, line) = raw
+    Frame(module_name, function_name, arity, file, line)
+  }))
+}
+
+/// Set the minimum severity for the entire node. Startup code normally calls
+/// this once. A handler may choose a stricter threshold independently.
+///
+/// ```pooka
+/// let assert Ok(_) = loggit.set_level(Level.Info)
+/// ```
+set_level(level: Level) -> Result(Nil, String) {
+  _Logger.set_level(_rank(level))
+}
+
+/// Install the short console formatter on OTP's default handler.
+///
+/// ```pooka
+/// let assert Ok(_) = loggit.install_console(Colour.Never)
+/// ```
+install_console(colour: Colour) -> Result(Nil, String) {
+  install_console_with_style(colour, ConsoleStyle.Simple)
+}
+
+/// Choose the console style while keeping the default handler's destination and filters.
+///
+/// ```pooka
+/// let assert Ok(_) = loggit.install_console_with_style(Colour.Auto, ConsoleStyle.Detailed)
+/// ```
+install_console_with_style(colour: Colour, style: ConsoleStyle) -> Result(
+  Nil,
+  String
+) {
+  let mode = match colour {
+    Colour.Auto -> 0
+    Colour.Always -> 1
+    Colour.Never -> 2
+  }
+  _Logger.install_console(mode, style == ConsoleStyle.Detailed)
+}
+
+/// Emit a structured event through OTP. Event fields override scoped fields
+/// with the same key.
+///
+/// ```pooka
+/// loggit.log(Level.Info, "request finished", [#("request_id", "req-7")])
+/// ```
+log(level: Level, message: String, fields: List(#(String, String))) {
+  _Logger.emit(_rank(level), message, fields)
+}
+
+/// Trace a detail while investigating a problem.
+debug(message: String) {
+  log(Level.Debug, message, [])
+}
+
+/// Record an ordinary application event.
+info(message: String) {
+  log(Level.Info, message, [])
+}
+
+/// Mark a problem the application can continue past.
+warning(message: String) {
+  log(Level.Warning, message, [])
+}
+
+/// Record an error message at the Logger boundary.
+error(message: String) {
+  log(Level.Error, message, [])
+}
+
+/// Attach context for this process during a callback. Nested scopes merge
+/// their fields and restore the earlier context even if the callback raises.
+/// Pass request fields explicitly when work moves to a different process.
+///
+/// ```pooka
+/// loggit.with_fields([#("request_id", "req-7")], fn() { loggit.info("request served") })
+/// ```
+with_fields(fields: List(#(String, String)), work: fn() -> a) -> a {
+  _Logger.with_fields(fields, work)
+}
+
+/// Catch a synchronous error, throw, or exit while preserving its stack.
+/// Use at a boundary where the caller can decide how to handle the failure.
+///
+/// ```pooka
+/// let assert Ok(42) = loggit.attempt(fn() { 42 })
+/// ```
+attempt(work: fn() -> a) -> Result(a, Failure) {
+  match _Logger.attempt(work) {
+    Ok(value) -> Ok(value)
+    Error(raw) -> Error(_failure(raw))
+  }
+}
+
+/// Send a captured failure as an error event with optional request context.
+report(message: String, failure: Failure, fields: List(#(String, String))) {
+  let frames = list.map(failure.frames, fn(frame) {
+    #(
+      frame.module_name,
+      frame.function_name,
+      frame.arity,
+      frame.file,
+      frame.line
+    )
+  })
+  _Logger.report(
+    message,
+    #(failure.kind, failure.reason, failure.source, frames),
+    fields
+  )
+}
+
+/// Start the node's Loggit collector. The callback runs on a dedicated
+/// process. It sees native OTP events too, subject to both Logger thresholds.
+/// At capacity, new events are dropped and counted. Capacity includes the
+/// event being handled. Install one collector per node.
+///
+/// ```pooka
+/// let assert Ok(_) = loggit.subscribe(Level.Error, 64, fn(event) { loggit.debug(event.message) })
+/// ```
+subscribe(
+  minimum: Level,
+  capacity: Int,
+  collect: fn(Event) -> Nil
+) -> Result(Nil, String) {
+  _Logger.subscribe(
+    _rank(minimum),
+    capacity,
+    fn(rank, message, time, origin, fields, failure) {
+      let captured = match failure {
+        Some(raw) -> Some(_failure(raw))
+        None -> None
+      }
+      collect(Event(_level(rank), message, time, origin, fields, captured))
+    }
+  )
+}
+
+/// Read the collector's overload and callback failure totals.
+sink_stats() -> Result(SinkStats, String) {
+  match _Logger.sink_stats() {
+    Ok(#(dropped, failed)) -> Ok(SinkStats(dropped, failed))
+    Error(reason) -> Error(reason)
+  }
+}
+
+/// Wait for events already sent from this process to reach the collector.
+/// Producers in other processes may still be logging.
+///
+/// ```pooka
+/// let assert Ok(_) = loggit.flush(1000)
+/// ```
+flush(timeout_ms: Int) -> Result(Nil, String) {
+  _Logger.flush(timeout_ms)
+}
+
+/// Remove the collector handler. Flush first if you need to wait for delivery.
+unsubscribe() -> Result(Nil, String) {
+  _Logger.unsubscribe()
+}
