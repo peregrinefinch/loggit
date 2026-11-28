@@ -8,6 +8,14 @@ Loggit sends Pooka events to [Erlang/OTP Logger](https://www.erlang.org/doc/apps
 It adds a console formatter and a typed, bounded event collector for integrations
 such as an error tracker.
 
+## Installation
+
+```sh
+pooka add loggit
+```
+
+## Usage
+
 ```pooka
 module main
 
